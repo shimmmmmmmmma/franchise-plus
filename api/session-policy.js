@@ -10,6 +10,10 @@
 const FALLBACK_ABSOLUTE_SECONDS = 12 * 60 * 60;
 const LAST_SEEN_THROTTLE_MS = 60_000;
 
+// Highest-role order used to pick the policy:
+//   SUPER_ADMIN > ADMIN > VERIFICATION_OFFICER > FRANCHISOR > APPLICANT
+// Working assumption confirmed for implementation — «فرض، در انتظار تأیید مالک»
+// (annotated in FP007_CTO_DECISIONS.md §۲.۱).
 const ROLE_RANK = Object.freeze({
   SUPER_ADMIN: 50,
   ADMIN: 40,
