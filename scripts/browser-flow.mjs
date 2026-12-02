@@ -318,11 +318,25 @@ async function main() {
     // 1) /login
     await ws.send('Page.navigate', { url: `${SITE}${BASE}/login/` });
     await waitFor(`document.readyState === 'complete' && !!document.getElementById('login-mobile')`, 'login page');
+    // The SSR markup exists before React hydrates; wait for the fiber to attach
+    // so the controlled input and submit handler are actually live.
+    await waitFor(
+      `!!Object.keys(document.getElementById('login-mobile')).some((key) => key.startsWith('__reactFiber'))`,
+      'React hydration',
+    );
     evidence.steps.push({ step: 'open /login', ok: true, url: await evaluate('location.pathname') });
 
-    // 2) submit the phone number
-    await evaluate(setterScript('login-mobile', PHONE));
-    await evaluate(`document.querySelector('#login-mobile').closest('form').requestSubmit()`);
+    // 2) submit the phone number (retry a few times in case of hydration races)
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      await evaluate(setterScript('login-mobile', PHONE));
+      await evaluate(`document.querySelector('#login-mobile').closest('form').requestSubmit()`);
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        if (await evaluate(`!!document.getElementById('login-code')`)) break;
+        await sleep(150);
+      }
+      if (await evaluate(`!!document.getElementById('login-code')`)) break;
+    }
     await waitFor(`!!document.getElementById('login-code')`, 'code stage');
     evidence.steps.push({ step: 'request code', ok: true });
 
