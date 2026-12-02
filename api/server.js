@@ -138,6 +138,21 @@ async function createServer(options = {}) {
   app.decorate('smsAdapter', smsAdapter);
   app.decorateRequest('auth', null);
 
+  // CORS فقط برای محیط توسعه و فقط با مبدأ دقیقِ اعلام‌شده؛ در production بسته است.
+  const allowedOrigin = (env.AUTH_ALLOWED_ORIGIN ?? '').trim();
+  if (allowedOrigin && nodeEnv !== 'production') {
+    app.addHook('onRequest', async (request, reply) => {
+      if (request.headers.origin === allowedOrigin) {
+        reply.header('access-control-allow-origin', allowedOrigin);
+        reply.header('access-control-allow-credentials', 'true');
+        reply.header('access-control-allow-methods', 'GET, POST, OPTIONS');
+        reply.header('access-control-allow-headers', 'content-type');
+        reply.header('vary', 'origin');
+      }
+      if (request.method === 'OPTIONS') return reply.code(204).send();
+    });
+  }
+
   app.addHook('preHandler', async (request) => {
     request.auth = null;
     const rawToken = readCookie(request.headers.cookie, SESSION_COOKIE);
@@ -425,18 +440,38 @@ async function createServer(options = {}) {
     if (!(await authorize(request, reply, { authenticatedOnly: true }))) return;
     reply.header('cache-control', 'no-store');
 
-    const revokedAt = now();
-    const revoked = await prisma.session.updateMany({
-      where: {
-        id: request.auth.sessionId,
-        userId: request.auth.userId,
-        revokedAt: null,
-        expiresAt: { gt: revokedAt },
-      },
-      data: { revokedAt, revokedReason: 'user_logout', lastSeenAt: revokedAt },
-    });
+    let result;
+    try {
+      result = await prisma.$transaction(async (tx) => {
+        const revokedAt = now();
+        const revoked = await tx.session.updateMany({
+          where: {
+            id: request.auth.sessionId,
+            userId: request.auth.userId,
+            revokedAt: null,
+            expiresAt: { gt: revokedAt },
+          },
+          data: { revokedAt, revokedReason: 'user_logout', lastSeenAt: revokedAt },
+        });
+        if (revoked.count !== 1) return { error: 'unauthorized' };
+
+        await writeAuditEvent(tx, request, {
+          actorUserId: request.auth.userId,
+          actorRoleCode: request.auth.activeRole?.code ?? null,
+          action: 'auth.logout',
+          entityType: 'Session',
+          entityId: request.auth.sessionId,
+          result: 'SUCCESS',
+          sessionId: request.auth.sessionId,
+        });
+        return { ok: true };
+      });
+    } catch (_error) {
+      return reply.code(503).send({ error: 'audit_unavailable' });
+    }
+
     clearSessionCookie(reply, env);
-    if (revoked.count !== 1) return reply.code(401).send({ error: 'unauthorized' });
+    if (result.error) return reply.code(401).send({ error: result.error });
     return reply.send({ loggedOut: true });
   });
 
@@ -514,7 +549,7 @@ async function createServer(options = {}) {
           sessionId: session.id,
           before: { activeRoleCode: session.activeRole?.code ?? null },
           after: { activeRoleCode: membership.role.code },
-          changedFields: ['activeRole'],
+          changedFields: ['activeRoleId'],
         });
         return { role: membership.role };
       });

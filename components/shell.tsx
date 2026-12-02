@@ -205,7 +205,7 @@ export function SiteHeader() {
           </nav>
 
           <div className="header__cta">
-            <Link href="/join/" className="btn btn--ghost btn--sm">
+            <Link href="/login/" className="btn btn--ghost btn--sm">
               ورود
             </Link>
             <Link href="/join/" className="btn btn--primary btn--sm">
@@ -285,7 +285,7 @@ export function SiteHeader() {
                 ←
               </span>
             </Link>
-            <Link href="/join/" className="btn btn--ghost" tabIndex={menuOpen ? 0 : -1}>
+            <Link href="/login/" className="btn btn--ghost" tabIndex={menuOpen ? 0 : -1}>
               ورود به حساب
             </Link>
           </div>
