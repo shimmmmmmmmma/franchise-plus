@@ -9,11 +9,20 @@ const { PrismaClient } = require('@prisma/client');
 const { authorize } = require('./authz');
 const { writeAuditEvent } = require('./audit');
 const { createMockSmsAdapter } = require('./sms-adapter');
+const { resolveSessionPolicy, isIdleExpired, shouldTouchLastSeen } = require('./session-policy');
 
 const SESSION_COOKIE = 'fp_session';
 const SESSION_TTL_SECONDS = 12 * 60 * 60;
-const OTP_TTL_MS = 5 * 60 * 1000;
+const OTP_TTL_MS = 180_000; // D-07: OTP lives 180 seconds
 const MAX_OTP_ATTEMPTS = 5;
+const DEFAULT_REQUEST_OTP_WINDOW_MS = 60 * 60_000; // D-07: request quotas per 60 minutes
+const OTP_COOLDOWN_DEFAULT_MS = 60_000; // D-07: 60s cooldown per phone, across purposes
+const OTP_FLOW_DEFAULT_MS = 15 * 60_000; // D-07: 15-minute non-renewable resend flow
+const OTP_RESEND_MAX_DEFAULT = 3; // D-07: 3 resends after the initial issuance
+const VERIFY_IP_LIMIT_DEFAULT = 30;
+const VERIFY_IP_WINDOW_DEFAULT_MS = 10 * 60_000; // D-07: 30 attempts / 10 min per IP
+const VERIFY_PAIR_LIMIT_DEFAULT = 10;
+const VERIFY_PAIR_WINDOW_DEFAULT_MS = 15 * 60_000; // D-07: 10 attempts / 15 min per IP+phone
 const IRAN_E164_RE = /^\+989\d{9}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -68,12 +77,24 @@ function newPublicId() {
   return `FP-${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
 }
 
-function createRateLimiter({ limit, windowMs, now }) {
+function createRateLimiter({ limit, windowMs, now, maxEntries = 10_000 }) {
   const buckets = new Map();
+  let calls = 0;
+
+  function pruneExpired(current) {
+    for (const [key, bucket] of buckets) {
+      if (current < bucket.startedAt || current - bucket.startedAt >= windowMs) buckets.delete(key);
+    }
+  }
+
   return {
     take(key) {
       const current = now().getTime();
+      calls += 1;
+      if (calls % 100 === 0 || buckets.size >= maxEntries) pruneExpired(current);
+
       let bucket = buckets.get(key);
+      if (!bucket && buckets.size >= maxEntries) return Math.max(1, Math.ceil(windowMs / 1000));
       if (!bucket || current - bucket.startedAt >= windowMs || current < bucket.startedAt) {
         bucket = { startedAt: current, count: 0 };
       }
@@ -87,17 +108,18 @@ function createRateLimiter({ limit, windowMs, now }) {
     },
     clear() {
       buckets.clear();
+      calls = 0;
     },
   };
 }
 
-function setSessionCookie(reply, token, env) {
+function setSessionCookie(reply, token, env, absoluteSeconds = SESSION_TTL_SECONDS) {
   const parts = [
     `${SESSION_COOKIE}=${token}`,
     'Path=/',
     'HttpOnly',
     'SameSite=Lax',
-    `Max-Age=${SESSION_TTL_SECONDS}`,
+    `Max-Age=${absoluteSeconds}`,
   ];
   if (env.NODE_ENV === 'production') parts.push('Secure');
   reply.header('set-cookie', parts.join('; '));
@@ -127,11 +149,36 @@ async function createServer(options = {}) {
   const now = options.now ?? (() => new Date());
   const otpSecret = options.otpHashSecret ?? crypto.randomBytes(32);
   const maxOtpAttempts = options.maxOtpAttempts ?? MAX_OTP_ATTEMPTS;
-  const limiter = createRateLimiter({
-    limit: options.requestOtpLimit ?? 5,
-    windowMs: options.requestOtpWindowMs ?? 60_000,
-    now,
-  });
+  const requestOtpWindowMs = options.requestOtpWindowMs ?? DEFAULT_REQUEST_OTP_WINDOW_MS;
+  const otpCooldownMs = options.otpCooldownMs ?? OTP_COOLDOWN_DEFAULT_MS;
+  const otpFlowMs = options.otpFlowMs ?? OTP_FLOW_DEFAULT_MS;
+  const otpResendMax = options.otpResendMax ?? OTP_RESEND_MAX_DEFAULT;
+  const rateLimiters = {
+    ip: createRateLimiter({ limit: options.requestOtpIpLimit ?? 20, windowMs: requestOtpWindowMs, now }),
+    phone: createRateLimiter({ limit: options.requestOtpPhoneLimit ?? 5, windowMs: requestOtpWindowMs, now }),
+    pair: createRateLimiter({ limit: options.requestOtpLimit ?? 5, windowMs: requestOtpWindowMs, now }),
+    verifyIp: createRateLimiter({ limit: options.verifyIpLimit ?? VERIFY_IP_LIMIT_DEFAULT, windowMs: options.verifyIpWindowMs ?? VERIFY_IP_WINDOW_DEFAULT_MS, now }),
+    verifyPair: createRateLimiter({ limit: options.verifyPairLimit ?? VERIFY_PAIR_LIMIT_DEFAULT, windowMs: options.verifyPairWindowMs ?? VERIFY_PAIR_WINDOW_DEFAULT_MS, now }),
+  };
+
+  // D-08-E: expired/idle session rejections are audited with result=DENY; the
+  // rejection itself must never depend on the audit write succeeding.
+  async function auditSessionRejection(request, session, reason) {
+    try {
+      await writeAuditEvent(prisma, request, {
+        actorUserId: session.userId,
+        actorRoleCode: session.activeRole?.code ?? null,
+        action: 'auth.session.reject',
+        entityType: 'Session',
+        entityId: session.id,
+        result: 'DENY',
+        sessionId: session.id,
+        reasonText: reason,
+      });
+    } catch (_error) {
+      // Intentionally swallowed: the session stays rejected either way.
+    }
+  }
 
   const app = Fastify({ logger: false, bodyLimit: 16 * 1024 });
   app.decorate('prisma', prisma);
@@ -157,11 +204,9 @@ async function createServer(options = {}) {
         },
       },
     });
-    const current = now();
     if (
       !session ||
       session.revokedAt ||
-      session.expiresAt <= current ||
       !session.user ||
       session.user.deletedAt ||
       session.user.status !== 'ACTIVE'
@@ -169,7 +214,32 @@ async function createServer(options = {}) {
       return;
     }
 
+    const current = now();
+    if (session.expiresAt <= current) {
+      await auditSessionRejection(request, session, 'expired');
+      return;
+    }
+
     const roles = session.user.roles.map((membership) => membership.role);
+    // D-08-E: the idle cutoff comes from the highest assigned role's policy,
+    // computed server-side only; the active role never chooses the policy.
+    const policy = resolveSessionPolicy(roles.map((role) => role.code));
+    if (isIdleExpired(policy, session.lastSeenAt.getTime(), current.getTime())) {
+      await auditSessionRejection(request, session, 'idle');
+      return;
+    }
+
+    if (shouldTouchLastSeen(session.lastSeenAt.getTime(), current.getTime())) {
+      try {
+        await prisma.session.updateMany({
+          where: { id: session.id, userId: session.userId, revokedAt: null, expiresAt: { gt: current } },
+          data: { lastSeenAt: current },
+        });
+      } catch (_error) {
+        // Best-effort refresh: a failed lastSeenAt move never fails the request.
+      }
+    }
+
     const activeRole = session.activeRole && roles.some((role) => role.id === session.activeRole.id)
       ? session.activeRole
       : null;
@@ -205,7 +275,11 @@ async function createServer(options = {}) {
       return reply.code(400).send({ error: 'invalid_otp_purpose' });
     }
 
-    const retryAfter = limiter.take(`${request.ip}:${mobileE164}`);
+    const retryAfter = Math.max(
+      rateLimiters.pair.take(`${request.ip}:${mobileE164}`),
+      rateLimiters.phone.take(mobileE164),
+      rateLimiters.ip.take(request.ip),
+    );
     if (retryAfter > 0) {
       reply.header('retry-after', String(retryAfter));
       return reply.code(429).send({ error: 'rate_limited' });
@@ -216,21 +290,83 @@ async function createServer(options = {}) {
     const current = now();
     const expiresAt = new Date(current.getTime() + OTP_TTL_MS);
 
+    let issuance;
     try {
-      await prisma.otpChallenge.updateMany({
-        where: { mobileE164, purpose, consumedAt: null, lockedAt: null },
-        data: { consumedAt: current },
+      issuance = await prisma.$transaction(async (tx) => {
+        // One lock per phone (not per purpose) so the cross-purpose cooldown is atomic.
+        const lockKey = mobileE164;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0::bigint))`;
+
+        // D-07: 60s cooldown per phone across purposes; rejected requests send Retry-After.
+        if (otpCooldownMs > 0) {
+          const latest = await tx.otpChallenge.findFirst({
+            where: { mobileE164 },
+            orderBy: { createdAt: 'desc' },
+            select: { createdAt: true },
+          });
+          if (latest) {
+            const elapsedMs = current.getTime() - latest.createdAt.getTime();
+            if (elapsedMs < otpCooldownMs) {
+              return {
+                error: 'rate_limited',
+                retryAfter: Math.max(1, Math.ceil((otpCooldownMs - elapsedMs) / 1000)),
+              };
+            }
+          }
+        }
+
+        // D-07: one 15-minute flow per phone+purpose, never renewed by issuance,
+        // capped at 1 initial + otpResendMax resends inside that flow.
+        const history = await tx.otpChallenge.findMany({
+          where: { mobileE164, purpose },
+          orderBy: { createdAt: 'asc' },
+          select: { createdAt: true },
+          take: 50,
+        });
+        let flowStartMs = null;
+        let flowCount = 0;
+        for (const row of history) {
+          const issuedMs = row.createdAt.getTime();
+          if (flowStartMs === null || issuedMs - flowStartMs > otpFlowMs) {
+            flowStartMs = issuedMs;
+            flowCount = 1;
+          } else {
+            flowCount += 1;
+          }
+        }
+        const flowAlive = flowStartMs !== null && current.getTime() - flowStartMs <= otpFlowMs;
+        if (flowAlive && flowCount >= 1 + otpResendMax) {
+          return {
+            error: 'rate_limited',
+            retryAfter: Math.max(1, Math.ceil((flowStartMs + otpFlowMs - current.getTime()) / 1000)),
+          };
+        }
+
+        await tx.otpChallenge.updateMany({
+          where: { mobileE164, purpose, consumedAt: null, lockedAt: null },
+          data: { consumedAt: current },
+        });
+        await tx.otpChallenge.create({
+          data: {
+            id: challengeId,
+            mobileE164,
+            purpose,
+            codeHash: otpDigest(otpSecret, challengeId, mobileE164, purpose, code),
+            attempts: 0,
+            expiresAt,
+          },
+        });
+        return { issued: true };
       });
-      await prisma.otpChallenge.create({
-        data: {
-          id: challengeId,
-          mobileE164,
-          purpose,
-          codeHash: otpDigest(otpSecret, challengeId, mobileE164, purpose, code),
-          attempts: 0,
-          expiresAt,
-        },
-      });
+    } catch (_error) {
+      return reply.code(503).send({ error: 'otp_delivery_unavailable' });
+    }
+    if (issuance && issuance.error === 'rate_limited') {
+      reply.header('retry-after', String(issuance.retryAfter));
+      return reply.code(429).send({ error: 'rate_limited' });
+    }
+
+    try {
       await smsAdapter.sendOtp({ mobileE164, code, challengeId });
     } catch (_error) {
       return reply.code(503).send({ error: 'otp_delivery_unavailable' });
@@ -249,6 +385,16 @@ async function createServer(options = {}) {
     if (!(await authorize(request, reply, { public: true }))) return;
     reply.header('cache-control', 'no-store');
 
+    // D-07: every verify attempt counts — first against the per-IP bucket
+    // (30 / 10 min), then against the IP+phone bucket (10 / 15 min) as soon
+    // as the challenge identifies the phone. Invalid shapes count on IP only.
+    const verifyIpKey = String(request.ip);
+    const verifyIpRetry = rateLimiters.verifyIp.take(verifyIpKey);
+    if (verifyIpRetry > 0) {
+      reply.header('retry-after', String(verifyIpRetry));
+      return reply.code(429).send({ error: 'rate_limited' });
+    }
+
     const body = request.body && typeof request.body === 'object' ? request.body : {};
     const { challengeId, code } = body;
     if (
@@ -261,6 +407,13 @@ async function createServer(options = {}) {
     }
 
     const challenge = await prisma.otpChallenge.findUnique({ where: { id: challengeId } });
+    if (challenge) {
+      const verifyPairRetry = rateLimiters.verifyPair.take(`${verifyIpKey}|${challenge.mobileE164}`);
+      if (verifyPairRetry > 0) {
+        reply.header('retry-after', String(verifyPairRetry));
+        return reply.code(429).send({ error: 'rate_limited' });
+      }
+    }
     if (!challenge || challenge.consumedAt) {
       return reply.code(400).send({ error: 'invalid_or_consumed_challenge' });
     }
@@ -328,7 +481,6 @@ async function createServer(options = {}) {
 
     const rawToken = crypto.randomBytes(32).toString('hex');
     const sessionTokenHash = sha256(rawToken);
-    const sessionExpiresAt = new Date(current.getTime() + SESSION_TTL_SECONDS * 1000);
     let result;
     try {
       result = await prisma.$transaction(async (tx) => {
@@ -378,6 +530,11 @@ async function createServer(options = {}) {
         const initialActiveRoleId = onlyActiveMembership?.roleId ?? null;
         const initialActiveRoleCode = onlyActiveMembership?.role.code ?? null;
 
+        // D-08-E: absolute timeout comes from the highest assigned role's
+        // policy (server-side only); the cookie Max-Age mirrors it below.
+        const sessionPolicy = resolveSessionPolicy(activeMemberships.map((membership) => membership.role.code));
+        const sessionExpiresAt = new Date(current.getTime() + sessionPolicy.absoluteSeconds * 1000);
+
         const session = await tx.session.create({
           data: {
             userId: user.id,
@@ -401,7 +558,7 @@ async function createServer(options = {}) {
           purposeCode: challenge.purpose,
           after: { activeRoleCode: initialActiveRoleCode },
         });
-        return { userId: user.id, sessionId: session.id };
+        return { userId: user.id, sessionId: session.id, absoluteSeconds: sessionPolicy.absoluteSeconds };
       });
     } catch (_error) {
       return reply.code(503).send({ error: 'authentication_unavailable' });
@@ -417,7 +574,7 @@ async function createServer(options = {}) {
       return reply.code(403).send({ error: result.error });
     }
 
-    setSessionCookie(reply, rawToken, env);
+    setSessionCookie(reply, rawToken, env, result.absoluteSeconds);
     return reply.code(200).send({ authenticated: true, userId: result.userId });
   });
 
@@ -426,17 +583,60 @@ async function createServer(options = {}) {
     reply.header('cache-control', 'no-store');
 
     const revokedAt = now();
-    const revoked = await prisma.session.updateMany({
-      where: {
-        id: request.auth.sessionId,
-        userId: request.auth.userId,
-        revokedAt: null,
-        expiresAt: { gt: revokedAt },
-      },
-      data: { revokedAt, revokedReason: 'user_logout', lastSeenAt: revokedAt },
-    });
+    let result;
+    try {
+      result = await prisma.$transaction(async (tx) => {
+        const sessionBefore = await tx.session.findFirst({
+          where: {
+            id: request.auth.sessionId,
+            userId: request.auth.userId,
+            revokedAt: null,
+            expiresAt: { gt: revokedAt },
+          },
+          select: { lastSeenAt: true },
+        });
+        if (!sessionBefore) return { error: 'unauthorized' };
+
+        const revoked = await tx.session.updateMany({
+          where: {
+            id: request.auth.sessionId,
+            userId: request.auth.userId,
+            revokedAt: null,
+            expiresAt: { gt: revokedAt },
+          },
+          data: { revokedAt, revokedReason: 'user_logout', lastSeenAt: revokedAt },
+        });
+        if (revoked.count !== 1) return { error: 'unauthorized' };
+
+        await writeAuditEvent(tx, request, {
+          actorUserId: request.auth.userId,
+          actorRoleCode: request.auth.activeRole?.code ?? null,
+          action: 'auth.logout',
+          entityType: 'Session',
+          entityId: request.auth.sessionId,
+          result: 'SUCCESS',
+          sessionId: request.auth.sessionId,
+          before: {
+            revokedAt: null,
+            revokedReason: null,
+            lastSeenAt: sessionBefore.lastSeenAt.toISOString(),
+          },
+          after: {
+            revokedAt: revokedAt.toISOString(),
+            revokedReason: 'user_logout',
+            lastSeenAt: revokedAt.toISOString(),
+          },
+          changedFields: ['revokedAt', 'revokedReason', 'lastSeenAt'],
+        });
+        return { loggedOut: true };
+      });
+    } catch (_error) {
+      clearSessionCookie(reply, env);
+      return reply.code(503).send({ error: 'audit_unavailable' });
+    }
+
     clearSessionCookie(reply, env);
-    if (revoked.count !== 1) return reply.code(401).send({ error: 'unauthorized' });
+    if (result.error === 'unauthorized') return reply.code(401).send({ error: result.error });
     return reply.send({ loggedOut: true });
   });
 
@@ -514,7 +714,7 @@ async function createServer(options = {}) {
           sessionId: session.id,
           before: { activeRoleCode: session.activeRole?.code ?? null },
           after: { activeRoleCode: membership.role.code },
-          changedFields: ['activeRole'],
+          changedFields: ['activeRoleId'],
         });
         return { role: membership.role };
       });
@@ -530,7 +730,11 @@ async function createServer(options = {}) {
   });
 
   app.addHook('onClose', async () => {
-    limiter.clear();
+    rateLimiters.ip.clear();
+    rateLimiters.phone.clear();
+    rateLimiters.pair.clear();
+    rateLimiters.verifyIp.clear();
+    rateLimiters.verifyPair.clear();
     if (ownsPrisma) await prisma.$disconnect();
   });
 

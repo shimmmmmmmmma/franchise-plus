@@ -78,6 +78,7 @@ const navItems = [
   { href: '/how-it-works/', label: 'چطور کار می‌کند' },
   { href: '/panel/admin/', label: 'پنل کارشناسان' },
   { href: '/dashboard/', label: 'پنل من' },
+  { href: '/account/', label: 'حساب کاربری' },
 ];
 
 export function SiteHeader() {
@@ -205,7 +206,7 @@ export function SiteHeader() {
           </nav>
 
           <div className="header__cta">
-            <Link href="/join/" className="btn btn--ghost btn--sm">
+            <Link href="/login/" className="btn btn--ghost btn--sm">
               ورود
             </Link>
             <Link href="/join/" className="btn btn--primary btn--sm">
@@ -285,7 +286,7 @@ export function SiteHeader() {
                 ←
               </span>
             </Link>
-            <Link href="/join/" className="btn btn--ghost" tabIndex={menuOpen ? 0 : -1}>
+            <Link href="/login/" className="btn btn--ghost" tabIndex={menuOpen ? 0 : -1}>
               ورود به حساب
             </Link>
           </div>
