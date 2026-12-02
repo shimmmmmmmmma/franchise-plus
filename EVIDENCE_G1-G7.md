@@ -212,3 +212,72 @@ Repo-state reconciliation (reported): the stated basis «main=e235cdb, clean tre
 - پیامک واقعی (only the mock-only SMS adapter ran؛ هیچ پیامکی ارسال نشد).
 - پرداخت / صورتحساب (no payment code touched).
 - استقرار production (only local export + local PostgreSQL; gh-pages publish not performed).
+
+---
+
+## Post-split re-runs (same working tree, history split per review)
+
+Commits: `bd9f4e3` code+tests · `1d4c4fe` docs(phase2) · `2c1ac3b` evidence · `c42d3f0` G5-driver hydration fix.
+
+### Task-1 raw output — `e235cdb` lookup (rebase blocked, nothing fabricated)
+
+```
+$ git rev-parse --verify "e235cdb^{commit}"
+fatal: Needed a single revision
+$ git cat-file --batch-all-objects --batch-check | grep "^e235c"
+no object with prefix e235c
+$ git remote -v
+(no output — no remotes configured)
+$ git bundle list-heads <each workspace bundle>
+franchise-plus-auth-api.bundle      → 1da6172 phase2/auth-api
+repo.bundle                         → 8655c1b main, a47d636 phase2/foundation
+franchise-plus-auth-api-4cc64e1.bundle → 4cc64e1 phase2/auth-api
+phase2-auth-ui.bundle               → branch head only
+$ grep -rl "e235cdb" /home/user (excluding .git)
+EVIDENCE_G1-G7.md   (this file's reconciliation note only)
+```
+
+Root cause (3 lines): the commit object `e235cdb` does not exist in this workspace's object database; no bundle or remote carries it; `git rebase --onto e235cdb …` therefore cannot run. Needs: a bundle/remote containing that object — then the exact rebase command from the review applies, keeping our versions of the five UI files, followed by G2–G5 re-runs.
+
+### G2 re-run (after split)
+
+```
+1..28
+# tests 28
+# pass 28
+# fail 0
+G2_EXIT=0
+```
+
+### G3 re-run
+
+```
+> tsc --noEmit
+G3_EXIT=0 (no output)
+```
+
+### G4 re-run
+
+```
+Static export safety check passed (dev demo and sensitive files/values are absent).
+G4_EXIT=0
+find out -name "*.html" | wc -l → 18   (16 content paths + 404×2)
+```
+
+### G5 re-run (after split)
+
+First re-run failed honestly: `fatal: timeout waiting for code stage` — the driver acted on SSR markup before React hydration, so the controlled input submitted an empty value; server probe for the flow phone returned 201 (server not at fault). Fix `c42d3f0` waits for the React fiber on `#login-mobile` and retries the submit. Second run:
+
+```json
+{ "ok": true, "steps": ["open /login", "request code", "devOtp captured", "verify code → /account",
+  "role switch (clicked APPLICANT)", "logout → /login", "/account shows logged-out state"],
+  "consoleErrors": [], "loggedOutVisible": true, "fatal": null }
+G5_EXIT=0   (networkFailures: only the expected 401 on /api/me)
+```
+
+### Review screenshots (Chromium headless via CDP, zero console errors)
+
+```
+/home/user/screenshots/login-desktop-1440.png    PNG 1440 x 900   (/login, desktop)
+/home/user/screenshots/account-mobile-375.png    PNG 375 x 2101   (/account logged-in, multi-role selector visible, full page)
+```
