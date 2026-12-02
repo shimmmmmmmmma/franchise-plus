@@ -78,6 +78,7 @@ const navItems = [
   { href: '/how-it-works/', label: 'چطور کار می‌کند' },
   { href: '/panel/admin/', label: 'پنل کارشناسان' },
   { href: '/dashboard/', label: 'پنل من' },
+  { href: '/account/', label: 'حساب کاربری' },
 ];
 
 export function SiteHeader() {

@@ -56,7 +56,7 @@ export const viewport: Viewport = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="fa" dir="rtl">
+    <html lang="fa" dir="rtl" suppressHydrationWarning>
       <head>
         {/* کلاس `js` پیش از رندر اضافه می‌شود؛ بدون آن همهٔ محتوا دیده می‌شود */}
         <script

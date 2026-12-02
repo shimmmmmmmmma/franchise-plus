@@ -1,215 +1,231 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useEffect, useState } from 'react';
 import { Crumbs, Notice } from '@/components/ui';
+import { ApiError, authErrorMessage, getMe, logout, selectActiveRole, type MeResponse } from '@/lib/api';
 import { faNum } from '@/lib/fa';
-import { api, ApiError, errorMessage, isApiConfigured, maskMobile, type MeResponse } from '@/lib/api';
 
-type State =
-  | { kind: 'loading' }
-  | { kind: 'guest' }
-  | { kind: 'ready'; me: MeResponse }
-  | { kind: 'error'; message: string };
+const statusLabels: Record<string, string> = {
+  ACTIVE: 'فعال',
+  PENDING_PHONE: 'در انتظار تأیید شماره',
+  SUSPENDED: 'معلق',
+  CLOSED: 'بسته‌شده',
+};
+
+/** نمایش ماسک‌شده شماره برای حساب خود کاربر: ‎+989121234559 → ۰۹۱۲***۴۵۵۹ */
+function maskMobile(mobileE164: string): string {
+  const national = mobileE164.startsWith('+98') ? `0${mobileE164.slice(3)}` : mobileE164;
+  if (national.length < 8) return '***';
+  return faNum(`${national.slice(0, 4)}***${national.slice(-4)}`);
+}
 
 export default function AccountPage() {
-  const [state, setState] = useState<State>({ kind: 'loading' });
-  const [busyRole, setBusyRole] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    setState({ kind: 'loading' });
-    try {
-      const me = await api.me();
-      setState({ kind: 'ready', me });
-    } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 401) {
-        setState({ kind: 'guest' });
-        return;
-      }
-      setState({ kind: 'error', message: errorMessage(caught) });
-    }
-  }, []);
+  const router = useRouter();
+  const [profile, setProfile] = useState<MeResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [unauthenticated, setUnauthenticated] = useState(false);
+  const [errorMessage, setErrorMessage] = useState('');
+  const [selectingRole, setSelectingRole] = useState('');
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    let cancelled = false;
+    setLoading(true);
+    setUnauthenticated(false);
+    setErrorMessage('');
+    getMe()
+      .then((result) => {
+        if (!cancelled) setProfile(result);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        setProfile(null);
+        if (error instanceof ApiError && error.status === 401) {
+          setUnauthenticated(true);
+        } else {
+          setErrorMessage(authErrorMessage(error));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadKey]);
 
-  async function chooseRole(roleCode: string) {
-    setBusyRole(roleCode);
-    setError(null);
+  function markSessionExpired() {
+    setProfile(null);
+    setUnauthenticated(true);
+    setErrorMessage('نشست شما منقضی یا نامعتبر است. برای ادامه دوباره وارد شوید.');
+  }
+
+  async function handleSelectRole(roleCode: string) {
+    if (!profile || profile.activeRole?.code === roleCode || selectingRole) return;
+    setSelectingRole(roleCode);
+    setErrorMessage('');
     try {
-      await api.setActiveRole(roleCode);
-      await load();
-    } catch (caught) {
-      setError(errorMessage(caught));
+      const result = await selectActiveRole(roleCode);
+      setProfile((current) => current ? { ...current, activeRole: result.activeRole } : current);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        markSessionExpired();
+      } else if (error instanceof ApiError && error.code === 'role_already_active') {
+        try {
+          setProfile(await getMe());
+          setErrorMessage(authErrorMessage(error));
+        } catch (refreshError) {
+          if (refreshError instanceof ApiError && refreshError.status === 401) markSessionExpired();
+          else setErrorMessage(authErrorMessage(refreshError));
+        }
+      } else {
+        setErrorMessage(authErrorMessage(error));
+      }
     } finally {
-      setBusyRole(null);
+      setSelectingRole('');
     }
   }
 
-  async function logout() {
-    setError(null);
+  async function handleLogout() {
+    setLoggingOut(true);
+    setErrorMessage('');
     try {
-      await api.logout();
-    } catch {
-      // حتی اگر باطل‌کردن نشست پاسخ نداد، کاربر باید از حالت وارد‌شده خارج شود.
+      await logout();
+      router.replace('/login/');
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) markSessionExpired();
+      else setErrorMessage(authErrorMessage(error));
+      setLoggingOut(false);
     }
-    setState({ kind: 'guest' });
+  }
+
+  function retryProfile() {
+    setProfile(null);
+    setUnauthenticated(false);
+    setErrorMessage('');
+    setLoading(true);
+    setReloadKey((key) => key + 1);
   }
 
   return (
-    <div className="container" style={{ paddingBottom: '3.5rem' }}>
-      <Crumbs items={[{ href: '/', label: 'خانه' }, { label: 'حساب من' }]} />
+    <div className="container auth-page">
+      <Crumbs items={[{ href: '/', label: 'خانه' }, { label: 'حساب کاربری' }]} />
 
       <header className="page-head">
-        <span className="eyebrow">حساب</span>
-        <h1 className="h1" style={{ marginTop: '0.8rem' }}>
-          حساب من
-        </h1>
-        <p className="lead" style={{ marginTop: '0.7rem' }}>
-          نقش فعال تعیین می‌کند چه پرونده‌هایی را می‌بینی. تغییر نقش، دسترسی را عوض می‌کند؛ نه هویت را.
+        <span className="eyebrow">حساب کاربری</span>
+        <h1 className="h1" style={{ marginTop: '0.65rem' }}>نمای کلی حساب</h1>
+        <p className="lead" style={{ marginTop: '0.55rem' }}>
+          اطلاعات و نقش‌های فعال حساب از سرویس احراز هویت دریافت می‌شود.
         </p>
       </header>
 
-      {!isApiConfigured() ? (
-        <Notice kind="warn" title="سرویس احراز هویت مستقر نشده">
-          این صفحه برای نمایش ساخته شده است، ولی سایت فعلی ایستا است و به API وصل نیست. پس از استقرار
-          سرویس، همین صفحه دادهٔ واقعی نشان می‌دهد.
-        </Notice>
+      {profile && errorMessage ? (
+        <div className="auth-alert" role="alert" aria-live="polite">{errorMessage}</div>
       ) : null}
 
-      {error ? (
-        <div style={{ marginTop: '1rem' }} role="alert">
-          <Notice kind="warn">{error}</Notice>
-        </div>
-      ) : null}
-
-      {state.kind === 'loading' ? (
-        <p className="muted small" style={{ marginTop: '1.6rem' }} aria-live="polite">
-          در حال خواندن وضعیت حساب…
-        </p>
-      ) : null}
-
-      {state.kind === 'guest' ? (
-        <section style={{ marginTop: '1.6rem', maxWidth: '34rem' }}>
-          <Notice kind="info" title="وارد نشده‌اید">
-            برای دیدن پرونده و نقش‌ها باید با شمارهٔ همراه وارد شوید.
-          </Notice>
-          <div className="auth-actions">
-            <Link href="/login/" className="btn btn--primary">
-              ورود با شمارهٔ همراه
-              <span className="btn__arrow" aria-hidden="true">←</span>
-            </Link>
-            <Link href="/join/" className="btn btn--quiet btn--sm">
-              ساخت پروندهٔ جدید
-            </Link>
-          </div>
+      {loading ? (
+        <section className="auth-card auth-account-card" aria-live="polite">
+          <p className="muted">در حال دریافت اطلاعات حساب…</p>
         </section>
-      ) : null}
-
-      {state.kind === 'error' ? (
-        <section style={{ marginTop: '1.6rem', maxWidth: '34rem' }}>
-          <Notice kind="warn" title="خواندن حساب ممکن نشد">
-            {state.message}
+      ) : unauthenticated ? (
+        <section className="auth-card auth-account-card">
+          <Notice kind="info" title="نشست فعال پیدا نشد">
+            {errorMessage || 'برای دیدن اطلاعات حساب، دوباره وارد شوید.'}
           </Notice>
-          <div className="auth-actions">
-            <button type="button" className="btn btn--ghost btn--sm" onClick={() => void load()}>
-              تلاش دوباره
-            </button>
-          </div>
+          <Link className="btn btn--primary" href="/login/" style={{ marginTop: '1.2rem' }}>
+            ورود به حساب
+          </Link>
         </section>
-      ) : null}
-
-      {state.kind === 'ready' ? (
-        <div className="auth-grid" style={{ marginTop: '1.4rem' }}>
-          <section className="auth-grid__main">
-            <dl className="kv">
-              <dt>شناسهٔ عمومی</dt>
-              <dd dir="ltr" style={{ fontFamily: 'var(--font-display)', letterSpacing: '0.04em' }}>
-                {state.me.user.publicId}
-              </dd>
-              <dt>شمارهٔ همراه</dt>
-              <dd>{faNum(maskMobile(state.me.user.mobileE164))}</dd>
-              <dt>وضعیت حساب</dt>
-              <dd>{state.me.user.status === 'ACTIVE' ? 'فعال' : state.me.user.status}</dd>
-              <dt>نقش فعال</dt>
-              <dd>{state.me.activeRole ? state.me.activeRole.titleFa : 'انتخاب نشده'}</dd>
+      ) : profile ? (
+        <div className="account-layout">
+          <section className="auth-card auth-account-card" aria-labelledby="account-profile-title">
+            <div className="auth-card__topline">
+              <span className="badge badge--ok">{statusLabels[profile.user.status] ?? profile.user.status}</span>
+              <span className="micro muted">شناسهٔ کاربر: {profile.user.publicId}</span>
+            </div>
+            <h2 className="h2" id="account-profile-title">مشخصات حساب</h2>
+            <dl className="account-facts">
+              <div>
+                <dt>شمارهٔ همراه</dt>
+                <dd dir="ltr">{maskMobile(profile.user.mobileE164)}</dd>
+              </div>
             </dl>
 
-            <h2 className="h2" style={{ marginTop: '2rem', fontSize: '1.15rem' }}>
-              نقش‌های شما
-            </h2>
+            <div className="account-role-section">
+              <div>
+                <h3 className="h3">نقش فعال</h3>
+                <p className="help">
+                  {profile.roles.length > 1
+                    ? 'برای ادامه، یکی از نقش‌های اختصاص‌یافته را انتخاب کن.'
+                    : 'نقش اختصاص‌یافته به حساب به‌صورت خودکار فعال شده است.'}
+                </p>
+              </div>
 
-            {state.me.roles.length === 0 ? (
-              <Notice kind="warn" title="هیچ نقشی تخصیص نیافته">
-                حساب ساخته شده ولی نقشی برای آن تعریف نشده است. با پشتیبانی تماس بگیرید.
-              </Notice>
-            ) : (
-              <>
-                <div className="roles-grid">
-                  {state.me.roles.map((role) => {
-                    const active = state.me.activeRole?.code === role.code;
+              {profile.roles.length > 1 ? (
+                <div className="account-role-list" role="group" aria-label="انتخاب نقش فعال">
+                  {profile.roles.map((role) => {
+                    const active = profile.activeRole?.code === role.code;
+                    const pending = selectingRole === role.code;
                     return (
                       <button
                         key={role.code}
                         type="button"
-                        className="role-pick"
+                        className="account-role-option"
                         aria-pressed={active}
-                        disabled={active || busyRole !== null}
-                        onClick={() => void chooseRole(role.code)}
+                        disabled={Boolean(selectingRole) || active}
+                        onClick={() => handleSelectRole(role.code)}
                       >
-                        <span className="role-pick__code">{role.code}</span>
-                        <span className="role-pick__title">{role.titleFa}</span>
-                        <span className="micro muted">
-                          {active
-                            ? 'همین حالا فعال است'
-                            : busyRole === role.code
-                              ? 'در حال تغییر…'
-                              : 'انتخاب این نقش'}
+                        <span className="account-role-option__copy">
+                          <strong>{role.titleFa}</strong>
+                          <small>{role.code}</small>
+                        </span>
+                        <span className="account-role-option__state">
+                          {pending ? 'در حال ثبت…' : active ? 'فعال' : 'انتخاب'}
                         </span>
                       </button>
                     );
                   })}
                 </div>
-                {state.me.roles.length > 1 && !state.me.activeRole ? (
-                  <p className="micro muted" style={{ marginTop: '0.9rem', lineHeight: 1.9 }}>
-                    چند نقش دارید؛ تا یکی را انتخاب نکنید، پرونده‌ها نمایش داده نمی‌شوند.
-                  </p>
-                ) : null}
-              </>
-            )}
+              ) : profile.activeRole ? (
+                <div className="account-role-current">
+                  <span className="badge badge--info">{profile.activeRole.titleFa}</span>
+                  <span className="micro muted">{profile.activeRole.code}</span>
+                </div>
+              ) : (
+                <p className="muted small">هنوز نقشی به حساب اختصاص داده نشده است.</p>
+              )}
+            </div>
 
-            <div className="auth-actions">
-              <Link href="/join/" className="btn btn--ghost btn--sm">
-                ادامهٔ پرونده
-                <span className="btn__arrow" aria-hidden="true">←</span>
-              </Link>
-              <button type="button" className="btn btn--quiet btn--sm" onClick={() => void logout()}>
-                خروج از حساب
+            <div className="account-actions">
+              <button type="button" className="btn btn--ghost" onClick={handleLogout} disabled={loggingOut}>
+                {loggingOut ? 'در حال خروج…' : 'خروج از حساب'}
               </button>
+              <Link href="/opportunities/" className="btn btn--quiet">دیدن فرصت‌ها</Link>
             </div>
           </section>
 
-          <aside className="auth-aside">
-            <div className="auth-aside__title">دسترسی چطور کنترل می‌شود</div>
-            <ol className="auth-list">
-              <li>
-                <span className="auth-list__n">۰۱</span>
-                <span>هر درخواست، نشست سرورساید و نقش فعال همان نشست را بررسی می‌کند.</span>
-              </li>
-              <li>
-                <span className="auth-list__n">۰۲</span>
-                <span>نقشی که به شما تخصیص نیافته باشد، حتی با درخواست دستی هم فعال نمی‌شود.</span>
-              </li>
-              <li>
-                <span className="auth-list__n">۰۳</span>
-                <span>هر تغییر نقش در گزارش ممیزی با زمان و نشست ثبت می‌شود.</span>
-              </li>
-            </ol>
+          <aside className="auth-aside auth-aside--light">
+            <span className="auth-aside__index">نشست امن</span>
+            <h2 className="h2">دسترسی متناسب با نقش</h2>
+            <p>
+              نقش فعال مشخص می‌کند کدام بخش‌های حساب در دسترس باشد. انتخاب نقش فقط از میان نقش‌هایی
+              ممکن است که قبلاً برای این حساب ثبت شده‌اند.
+            </p>
           </aside>
         </div>
-      ) : null}
+      ) : (
+        <section className="auth-card auth-account-card" role="status">
+          <Notice kind="warn" title="اطلاعات حساب دریافت نشد">
+            {errorMessage || 'کمی بعد دوباره تلاش کنید.'}
+          </Notice>
+          <button type="button" className="btn btn--primary" onClick={retryProfile} style={{ marginTop: '1.2rem' }}>
+            تلاش دوباره
+          </button>
+        </section>
+      )}
     </div>
   );
 }
