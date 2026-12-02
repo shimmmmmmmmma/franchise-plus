@@ -1768,8 +1768,8 @@ body { font-family: var(--font-body); }
 .auth-aside__index { color: var(--bronze-3); font-size: var(--fs-micro); letter-spacing: 0.08em; }
 .auth-aside p { color: rgba(245, 241, 233, 0.72); font-size: var(--fs-sm); line-height: 1.95; }
 .auth-aside__rule { height: 1px; margin-block: 0.25rem; background: var(--line-inverse); }
-.auth-aside--light { align-self: start; background: var(--bone); color: var(--ink); }
-.auth-aside--light::after { border-color: var(--line); }
+.auth-aside--light { align-self: start; background: var(--bone); color: var(--ink); border: 0; }
+.auth-aside--light::after { content: none; }
 .auth-aside--light .auth-aside__index { color: var(--bronze); }
 .auth-aside--light p { color: var(--muted); }
 .auth-alert {

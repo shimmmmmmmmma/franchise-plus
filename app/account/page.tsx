@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { Crumbs, Notice } from '@/components/ui';
 import { ApiError, authErrorMessage, getMe, logout, selectActiveRole, type MeResponse } from '@/lib/api';
+import { faNum } from '@/lib/fa';
 
 const statusLabels: Record<string, string> = {
   ACTIVE: 'فعال',
@@ -12,6 +13,13 @@ const statusLabels: Record<string, string> = {
   SUSPENDED: 'معلق',
   CLOSED: 'بسته‌شده',
 };
+
+/** نمایش ماسک‌شده شماره برای حساب خود کاربر: ‎+989121234559 → ۰۹۱۲***۴۵۵۹ */
+function maskMobile(mobileE164: string): string {
+  const national = mobileE164.startsWith('+98') ? `0${mobileE164.slice(3)}` : mobileE164;
+  if (national.length < 8) return '***';
+  return faNum(`${national.slice(0, 4)}***${national.slice(-4)}`);
+}
 
 export default function AccountPage() {
   const router = useRouter();
@@ -142,11 +150,7 @@ export default function AccountPage() {
             <dl className="account-facts">
               <div>
                 <dt>شمارهٔ همراه</dt>
-                <dd dir="ltr">{profile.user.mobileE164}</dd>
-              </div>
-              <div>
-                <dt>وضعیت حساب</dt>
-                <dd>{statusLabels[profile.user.status] ?? profile.user.status}</dd>
+                <dd dir="ltr">{maskMobile(profile.user.mobileE164)}</dd>
               </div>
             </dl>
 
